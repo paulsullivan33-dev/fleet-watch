@@ -50,6 +50,11 @@ FILELIST_PORT=8081
 FILELIST_WORKER_HOST="paul@192.168.1.119"
 # NerdMiners (drop-out alerts only for miners seen before).
 MINER_IPS="192.168.1.125 192.168.1.154 192.168.1.188 192.168.1.190"
+# NerdMiner drop history (2026-11-23): persistent drop/return log with
+# durations and daily tallies, rendered to a big-text index.html.
+# Empty = off. Enable on ONE watcher only, or the histories double up.
+#MINER_HISTORY_DIR="$HOME/fleet-watch/miner-history"
+#MINER_HISTORY_SYNC="paul@192.168.1.119:/myData/share1/miner-history"
 # Daily newly-failed systemd units. Hosts this box cannot SSH to are
 # reported as coverage gaps, never alerts.
 FAILED_UNIT_HOSTS="paul@192.168.1.236 paul@192.168.1.119 paul@192.168.1.118 paul@192.168.1.92 paul@192.168.1.248 paul@192.168.1.185 paul@192.168.1.165 paul@192.168.1.179"

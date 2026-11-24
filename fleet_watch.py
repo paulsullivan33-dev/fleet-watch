@@ -62,6 +62,11 @@ import time
 import urllib.request
 from datetime import datetime
 
+try:
+    from zoneinfo import ZoneInfo
+except Exception:  # Python < 3.9: miner history falls back to local time
+    ZoneInfo = None
+
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # ---------------------------------------------------------------- config
@@ -84,6 +89,15 @@ DEFAULTS = {
     "FILELIST_PORT": "8081",
     "FILELIST_WORKER_HOST": "paul@192.168.1.119",
     "MINER_IPS": "192.168.1.125 192.168.1.154 192.168.1.188 192.168.1.190",
+    # NerdMiner drop history (2026-11-23). MINER_HISTORY_DIR empty = off.
+    # When set, each miner check also appends drop/return events to
+    # events.jsonl in that dir, keeps state.json, and renders a big-text
+    # index.html. MINER_HISTORY_SYNC (host:path) optionally scps the
+    # three files after a change. Enable on ONE watcher only, or the
+    # two histories double up. Recording only — alerts are unaffected,
+    # and recorder failures are logged, never raised.
+    "MINER_HISTORY_DIR": "",
+    "MINER_HISTORY_SYNC": "",
     "FAILED_UNIT_HOSTS": "",
     "FAILED_UNITS_INTERVAL_H": "23",
     "USENET_HOST": "paul@192.168.1.119",
@@ -773,13 +787,20 @@ def check_filelist(w, now=None):
 
 # ---------------------------------------------------------------- miners
 
-def miner_present_set(w):
+def miner_swarm_snapshot(w):
+    """Poll every miner's /swarm once. Returns (present, responders):
+    present is the space-joined sorted string of IPs in the swarm
+    (responders plus every device IP any responder names); responders
+    is the list of miner IPs whose own /swarm answered. An empty
+    responders list means the check itself was unreadable."""
     present = set()
+    responders = []
     for ip in w.cfg.get("MINER_IPS", "").split():
         try:
             req = urllib.request.Request(f"http://{ip}/swarm")
             with urllib.request.urlopen(req, timeout=5) as resp:
                 data = json.load(resp)
+            responders.append(ip)
             present.add(ip)
             for dev in data.get("devices", []):
                 dip = str(dev.get("ip", ""))
@@ -787,7 +808,11 @@ def miner_present_set(w):
                     present.add(dip)
         except Exception:
             continue
-    return " ".join(sorted(present))
+    return " ".join(sorted(present)), responders
+
+
+def miner_present_set(w):
+    return miner_swarm_snapshot(w)[0]
 
 
 def in_list(item, lst):
@@ -829,10 +854,369 @@ def miners_eval(w, present):
         f"[miners] present:{present or ' none'} | down:{new_down.strip() or ' none'}")
 
 
+# ------------------------------------------------------- miner history
+# Persistent NerdMiner drop history (2026-11-23): every drop and return
+# with timestamps and durations, daily tallies, and a big-text page.
+# Recording only — the alert path above is untouched, a drop is only
+# recorded once fleet-watch's own 2-check debounce has put the miner in
+# miners_down, and every failure here is logged and swallowed so a
+# history bug can never affect alerting. Times are fleet-watch check
+# times (cron cadence, ~10 min) in America/Chicago. Timing is recorded;
+# no cause for a drop is ever inferred.
+
+def ct_now():
+    """Current time in America/Chicago (fleet local time)."""
+    if ZoneInfo is not None:
+        try:
+            return datetime.now(ZoneInfo("America/Chicago"))
+        except Exception:
+            pass
+    return datetime.now().astimezone()
+
+
+def _mh_paths(w):
+    d = os.path.expanduser(w.cfg.get("MINER_HISTORY_DIR", "") or "")
+    return (d, os.path.join(d, "state.json"),
+            os.path.join(d, "events.jsonl"), os.path.join(d, "index.html"))
+
+
+def _mh_load_state(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            st = json.load(f)
+        if isinstance(st, dict) and isinstance(st.get("miners"), dict):
+            return st
+    except Exception:
+        pass
+    return {"baseline_done": False, "miners": {}}
+
+
+def _mh_save_state(path, st):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def _mh_append_event(path, ev):
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(ev, sort_keys=True) + "\n")
+
+
+def _mh_read_events(path):
+    events = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    events.append(json.loads(line))
+                except Exception:
+                    continue
+    except FileNotFoundError:
+        pass
+    return events
+
+
+def _mh_parse_ts(s):
+    try:
+        return datetime.fromisoformat(s)
+    except Exception:
+        return None
+
+
+def _mh_fmt_ts(iso):
+    dt = _mh_parse_ts(iso)
+    if dt is None:
+        return iso or "?"
+    return dt.strftime("%Y-%m-%d %H:%M %Z")
+
+
+def _mh_fmt_dur(sec):
+    sec = int(round(float(sec)))
+    if sec < 60:
+        return f"{sec}s"
+    m, _s = divmod(sec, 60)
+    h, m = divmod(m, 60)
+    if h:
+        return f"{h}h {m}m"
+    return f"{m}m"
+
+
+def miner_history_record(w, present, responders):
+    """Record one miner check in the drop history. Gated by
+    MINER_HISTORY_DIR (empty = off). Never raises."""
+    if not (w.cfg.get("MINER_HISTORY_DIR", "") or "").strip():
+        return
+    try:
+        _miner_history_record(w, present, responders)
+    except Exception as e:
+        try:
+            w.log(f"miner history: recording failed: {e!r}")
+        except Exception:
+            pass
+
+
+def _miner_history_record(w, present, responders):
+    hist_dir, state_path, events_path, page_path = _mh_paths(w)
+    os.makedirs(hist_dir, exist_ok=True)
+    now = ct_now()
+    now_iso = now.isoformat(timespec="seconds")
+    ips = w.cfg.get("MINER_IPS", "").split()
+    present_set = set(present.split())
+    down_set = set((w.state.get("miners_down", "") or "").split())
+    st = _mh_load_state(state_path)
+    miners = st.setdefault("miners", {})
+    changed = False
+
+    if not responders:
+        # No /swarm read succeeded at all: the check itself is
+        # unreadable. That is NOT a drop — record it and move on.
+        _mh_append_event(events_path, {"event": "unreadable", "ts": now_iso})
+        w.log("miner history: swarm check unreadable (no /swarm answered)")
+        changed = True
+    elif not st.get("baseline_done"):
+        for ip in ips:
+            if ip in present_set:
+                miners[ip] = {"state": "up", "absent_since": None,
+                              "drop_start": None}
+                ev_state = "present"
+            elif ip in down_set:
+                miners[ip] = {"state": "down", "absent_since": now_iso,
+                              "drop_start": now_iso}
+                ev_state = "down"
+            else:
+                miners[ip] = {"state": "up", "absent_since": now_iso,
+                              "drop_start": None}
+                ev_state = "absent"
+            _mh_append_event(events_path,
+                             {"event": "baseline", "miner": ip,
+                              "state": ev_state, "ts": now_iso})
+        st["baseline_done"] = True
+        w.log("miner history: baseline recorded")
+        changed = True
+    else:
+        for ip in ips:
+            m = miners.setdefault(ip, {"state": "up", "absent_since": None,
+                                       "drop_start": None})
+            if ip in present_set:
+                if m.get("state") == "down":
+                    start = m.get("drop_start") or now_iso
+                    sdt = _mh_parse_ts(start)
+                    dur = (now - sdt).total_seconds() if sdt else 0
+                    _mh_append_event(events_path,
+                                     {"event": "return", "miner": ip,
+                                      "start": start, "end": now_iso,
+                                      "duration_sec": int(dur)})
+                    w.log(f"miner history: {ip} returned after "
+                          f"{_mh_fmt_dur(dur)}")
+                    changed = True
+                m["state"] = "up"
+                m["absent_since"] = None
+                m["drop_start"] = None
+            elif ip in down_set:
+                if m.get("state") != "down":
+                    start = m.get("absent_since") or now_iso
+                    _mh_append_event(events_path,
+                                     {"event": "drop", "miner": ip,
+                                      "start": start, "ts": now_iso})
+                    m["state"] = "down"
+                    m["drop_start"] = start
+                    w.log(f"miner history: {ip} drop recorded "
+                          f"(out since {start})")
+                    changed = True
+                m["absent_since"] = None
+            elif m.get("state") == "up" and not m.get("absent_since"):
+                # Absent, but the debounce has not fired yet: remember
+                # when the absence began. No event unless it reaches
+                # the down set.
+                m["absent_since"] = now_iso
+                changed = True
+    _mh_save_state(state_path, st)
+    # An open drop makes today's tallies grow between checks, so the
+    # page (and its synced copy) is refreshed while any miner is out.
+    if changed or any(m.get("state") == "down" for m in miners.values()):
+        _mh_render(w, hist_dir, events_path, page_path, st)
+        _mh_sync(w, hist_dir)
+
+
+def _mh_render(w, hist_dir, events_path, page_path, st):
+    import html as _html
+    esc = _html.escape
+    events = _mh_read_events(events_path)
+    now = ct_now()
+    now_iso = now.isoformat(timespec="seconds")
+    today = now.date()
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    ips = w.cfg.get("MINER_IPS", "").split()
+    miners = st.get("miners", {})
+
+    swap_iso = None
+    try:
+        with open(os.path.join(hist_dir, "swap_time"),
+                  encoding="utf-8") as f:
+            swap_iso = f.read().strip() or None
+    except Exception:
+        swap_iso = None
+    swap_dt = _mh_parse_ts(swap_iso) if swap_iso else None
+
+    def swap_tag(iso):
+        if swap_dt is None:
+            return ""
+        dt = _mh_parse_ts(iso)
+        if dt is None:
+            return ""
+        return " (before swap)" if dt < swap_dt else " (after swap)"
+
+    stats = {ip: {"drops_today": 0, "out_today": 0.0, "counting": False,
+                  "drops_total": 0, "out_total": 0.0} for ip in ips}
+    for ev in events:
+        ip = ev.get("miner")
+        if ip not in stats:
+            continue
+        if ev.get("event") == "drop":
+            stats[ip]["drops_total"] += 1
+            sdt = _mh_parse_ts(ev.get("start", ""))
+            if sdt and sdt.date() == today:
+                stats[ip]["drops_today"] += 1
+        elif ev.get("event") == "return":
+            dur = float(ev.get("duration_sec") or 0)
+            stats[ip]["out_total"] += dur
+            sdt = _mh_parse_ts(ev.get("start", ""))
+            if sdt and sdt.date() == today:
+                stats[ip]["out_today"] += dur
+    for ip in ips:
+        m = miners.get(ip, {})
+        if m.get("state") == "down":
+            sdt = _mh_parse_ts(m.get("drop_start", ""))
+            if sdt:
+                stats[ip]["out_total"] += max(
+                    0.0, (now - sdt).total_seconds())
+                if sdt.date() == today:
+                    stats[ip]["out_today"] += (now - sdt).total_seconds()
+                    stats[ip]["counting"] = True
+                elif sdt < midnight:
+                    stats[ip]["out_today"] += (now - midnight).total_seconds()
+                    stats[ip]["counting"] = True
+
+    rows = []
+    for ip in ips:
+        m = miners.get(ip, {})
+        if m.get("state") == "down":
+            status = f"OUT since {_mh_fmt_ts(m.get('drop_start'))}"
+            cls = "out"
+        else:
+            status = "Present"
+            cls = "ok"
+        s = stats[ip]
+        rows.append(
+            f'<tr><td>{esc(ip)}</td><td class="{cls}">{esc(status)}</td>'
+            f"<td>{s['drops_today']}</td>"
+            f"<td>{_mh_fmt_dur(s['out_today'])}"
+            f"{' and counting' if s['counting'] else ''}</td>"
+            f"<td>{s['drops_total']}</td>"
+            f"<td>{_mh_fmt_dur(s['out_total'])}</td></tr>")
+
+    ev_lines = []
+    for ev in reversed(events):
+        kind = ev.get("event")
+        ip = ev.get("miner", "")
+        if kind == "baseline":
+            line = (f"{_mh_fmt_ts(ev.get('ts'))} — baseline: {ip} "
+                    f"{ev.get('state', '?')} when history started")
+            tag_iso = ev.get("ts")
+        elif kind == "drop":
+            line = (f"{_mh_fmt_ts(ev.get('start'))} — {ip} dropped out "
+                    f"(first seen out at this check)")
+            tag_iso = ev.get("start")
+        elif kind == "return":
+            line = (f"{_mh_fmt_ts(ev.get('end'))} — {ip} returned; out "
+                    f"since {_mh_fmt_ts(ev.get('start'))}; hang lasted "
+                    f"{_mh_fmt_dur(ev.get('duration_sec') or 0)}")
+            tag_iso = ev.get("start")
+        elif kind == "unreadable":
+            line = (f"{_mh_fmt_ts(ev.get('ts'))} — swarm check "
+                    f"unreadable: no miner answered (not a drop)")
+            tag_iso = ev.get("ts")
+        else:
+            line = f"{_mh_fmt_ts(ev.get('ts'))} — {kind} {ip}"
+            tag_iso = ev.get("ts")
+        ev_lines.append(f"<li>{esc(line + swap_tag(tag_iso))}</li>")
+
+    if swap_dt is not None:
+        swap_html = (f"<p>Port/cable swap noted: "
+                     f"{esc(_mh_fmt_ts(swap_iso))}. Events are labelled "
+                     f"before/after the swap.</p>")
+    else:
+        swap_html = "<p>Port/cable swap: not yet noted.</p>"
+
+    page = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>NerdMiner drop history</title>
+<style>
+body {{ font-family: sans-serif; font-size: 27px; line-height: 1.5;
+       margin: 2rem; max-width: 60rem; }}
+h1 {{ font-size: 44px; }}
+h2 {{ font-size: 34px; margin-top: 2.2rem; }}
+table {{ border-collapse: collapse; font-size: 27px; }}
+th, td {{ border: 2px solid #888; padding: 0.45rem 0.9rem;
+         text-align: left; }}
+td.out {{ font-weight: bold; }}
+li {{ margin: 0.35rem 0; }}
+</style>
+</head>
+<body>
+<h1>NerdMiner drop history</h1>
+<p>Updated {_mh_fmt_ts(now_iso)}</p>
+<p>Times are fleet-watch check times (checks run about every 10
+minutes), Central time. A drop is recorded when a miner has been out
+of the swarm for two checks in a row; its start is the first check
+that found it missing. Timing only — no cause is recorded.</p>
+<h2>Status and tallies</h2>
+<table>
+<tr><th>Miner</th><th>Status</th><th>Drops today</th>
+<th>Time out today</th><th>Drops all-time</th><th>Time out all-time</th></tr>
+{''.join(rows)}
+</table>
+<h2>The .190 port/cable swap</h2>
+{swap_html}
+<h2>Events (newest first)</h2>
+<ul>
+{''.join(ev_lines)}
+</ul>
+</body>
+</html>
+"""
+    tmp = page_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(page)
+    os.replace(tmp, page_path)
+
+
+def _mh_sync(w, hist_dir):
+    target = (w.cfg.get("MINER_HISTORY_SYNC", "") or "").strip()
+    if not target:
+        return
+    files = [os.path.join(hist_dir, n)
+             for n in ("index.html", "events.jsonl", "state.json")]
+    rc, out = w.run(["scp", "-o", "BatchMode=yes", "-o",
+                     "ConnectTimeout=10"] + files +
+                    [target.rstrip("/") + "/"], timeout=30)
+    if rc != 0:
+        w.log(f"miner history: sync to {target} failed rc={rc}: "
+              f"{(out or '').strip()[:200]}")
+
+
 def check_miners(w):
     if not w.cfg.get("MINER_IPS", "").split():
         return
-    miners_eval(w, miner_present_set(w))
+    present, responders = miner_swarm_snapshot(w)
+    miners_eval(w, present)
+    miner_history_record(w, present, responders)
 
 
 # ----------------------------------------------------------- failed units
