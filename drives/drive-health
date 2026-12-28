@@ -1,0 +1,92 @@
+#!/usr/bin/python3 -I
+"""Reports the health of every real drive, one line each. Needs root, ignores any options, and changes nothing on the drives.
+
+  /dev/sda: passed | MODEL | hours=1234 reallocated=0 pending=0 uncorrectable=0
+
+The word after the name is passed, warning, failed, asleep or unchecked. A sleeping drive is not woken: its last result is repeated.
+"""
+import json, os, re, subprocess, sys, tempfile, time
+
+SAVED = "/run/drive-health.json"          # so several watchers asking at once cost one look at the drives
+FRESH = 25 * 60
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f: return f.read().strip()
+    except OSError: return ""
+
+
+def drives():
+    for name in sorted(os.listdir("/sys/block")):
+        base = "/sys/block/" + name
+        if not re.fullmatch(r"sd[a-z]+|nvme\d+n\d+", name) or read(base + "/removable") == "1" or read(base + "/size") in ("", "0"): continue
+        if re.search(r"QEMU|VBOX|VMware|Virtual", read(base + "/device/vendor") + read(base + "/device/model")): continue
+        yield name
+
+
+def smart(dev, *extra):
+    try:
+        p = subprocess.run(["smartctl", "-j", "-i", "-H", "-A", "-n", "standby,3", *extra, dev], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=30, env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
+        return p.returncode, json.loads(p.stdout.decode("utf-8", "replace") or "{}")
+    except (OSError, ValueError, subprocess.TimeoutExpired): return -1, {}
+
+
+def judge(d):
+    """Returns (word, facts). The drive's own verdict comes first, then the early warning signs it tends to leave out."""
+    ok = d.get("smart_status", {}).get("passed")
+    n = {"hours": d.get("power_on_time", {}).get("hours"), "temp": d.get("temperature", {}).get("current")}
+    warn = False
+    nv = d.get("nvme_smart_health_information_log")
+    if nv:
+        n.update(wear=f"{nv.get('percentage_used', 0)}%", media_errors=nv.get("media_errors", 0), spare=f"{nv.get('available_spare', 100)}%", critical=nv.get("critical_warning", 0))
+        warn = bool(nv.get("media_errors")) or nv.get("percentage_used", 0) >= 90 or bool(nv.get("critical_warning")) or nv.get("available_spare", 100) < nv.get("available_spare_threshold", 0)
+    else:
+        raw = {a.get("id"): a.get("raw", {}).get("value", 0) for a in d.get("ata_smart_attributes", {}).get("table", [])}
+        n.update(reallocated=raw.get(5), pending=raw.get(197), uncorrectable=raw.get(198))
+        warn = bool(raw.get(197)) or bool(raw.get(198)) or (raw.get(5) or 0) > 10
+        if any(a.get("when_failed") == "now" for a in d.get("ata_smart_attributes", {}).get("table", [])): warn = True
+    if ok is None: return "unchecked", n
+    return "failed" if not ok else "warning" if warn else "passed", n
+
+
+def look():
+    old = saved().get("drives", {})
+    out = {}
+    for name in drives():
+        dev = "/dev/" + name
+        code, d = smart(dev)
+        if code == 3 and "smart_status" not in d:
+            out[dev] = old.get(dev) or "asleep"
+            continue
+        if "smart_status" not in d and name.startswith("sd"):
+            code2, d2 = smart(dev, "-d", "sat")          # many USB enclosures need this
+            if "smart_status" in d2: d = d2
+        word, n = judge(d)
+        model = re.sub(r"[^A-Za-z0-9 ._/+-]", "", d.get("model_name") or "unknown model")[:50]
+        out[dev] = f"{word} | {model} | " + " ".join(f"{k}={v}" for k, v in n.items() if v is not None)
+    return out
+
+
+def saved():
+    try:
+        s = os.stat(SAVED)
+        if s.st_uid != 0: return {}
+        with open(SAVED) as f: return json.load(f)
+    except (OSError, ValueError): return {}
+
+
+def main():
+    if os.geteuid() != 0: sys.exit("drive-health needs root")
+    s = saved()
+    if not (0 <= time.time() - s.get("when", 0) < FRESH):
+        s = {"when": time.time(), "drives": look()}
+        fd, tmp = tempfile.mkstemp(dir="/run", prefix=".drive-health-")
+        with os.fdopen(fd, "w") as f: json.dump(s, f)
+        os.replace(tmp, SAVED)
+    for dev, text in s["drives"].items(): print(f"{dev}: {text}")
+    if not s["drives"]: print("no drives to check")
+
+
+if __name__ == "__main__": main()
