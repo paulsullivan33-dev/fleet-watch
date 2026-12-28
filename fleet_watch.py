@@ -295,8 +295,13 @@ class Watcher:
 # The remote probe text mirrors the bash PROBE byte-for-byte except the
 # OOM section: it now reports uptime seconds plus the last 5 kills
 # UNfiltered, so the watcher can apply its per-event memory locally.
+# The drive section also differs: it prefers drives/drive-health where
+# that is installed, and says "unchecked" instead of staying silent.
+#
+# Every section must end in a newline. The inode count once didn't, so
+# the next header was glued on ("1== smart") and neither was ever read.
 
-PROBE_TEMPLATE = r'''echo "== uptime"; uptime; echo "== df"; df -Ph -x tmpfs -x devtmpfs -x overlay -x squashfs 2>/dev/null; echo "== mem"; free -m | head -2; echo "== cores"; nproc; echo "== temp"; (vcgencmd measure_temp 2>/dev/null || awk "{print \$1/1000 \" C\"}" /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo n/a); echo "== oom"; up=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0); echo "uptime_sec=$up"; dmesg 2>/dev/null | grep -i "killed process" | tail -5; echo "== ollama"; curl -s -m 5 http://localhost:11434/api/tags -o /dev/null -w "api_http=%{http_code}\n" || echo "api=down"; echo "== failedsvc"; systemctl --failed --no-legend 2>/dev/null | head -20; echo "== rebootreq"; [ -f /var/run/reboot-required ] && echo yes || echo no; echo "== inodes"; df -iP / 2>/dev/null | tail -1 | tr -s " " | cut -d" " -f5 | tr -cd "0-9"; echo "== smart"; for d in /dev/sda /dev/sdb /dev/nvme0n1 /dev/mmcblk0; do [ -b "$d" ] || continue; r=$(sudo -n smartctl -H "$d" 2>/dev/null || smartctl -H "$d" 2>/dev/null) || continue; w=$(echo "$r" | grep -oiE "passed|failed" | head -1); [ -n "$w" ] && echo "$d: $w"; done; echo "== ro"; grep -E " (ext4|xfs|btrfs) " /proc/mounts 2>/dev/null | grep -v "bind" | grep -vE " /(snap|var/snap)(/|$)" | cut -d" " -f2,4 | grep -E "[ ,]ro(,|$)" | cut -d" " -f1 | head -5; echo "== dmesg"; dmesg 2>/dev/null | grep -iE "I/O error|EXT4-fs error|Buffer I/O error|scsi error" | tail -5; echo "== clock"; timedatectl show -p NTPSynchronized --value 2>/dev/null || echo unknown; echo "== end"'''
+PROBE_TEMPLATE = r'''echo "== uptime"; uptime; echo "== df"; df -Ph -x tmpfs -x devtmpfs -x overlay -x squashfs 2>/dev/null; echo "== mem"; free -m | head -2; echo "== cores"; nproc; echo "== temp"; (vcgencmd measure_temp 2>/dev/null || awk "{print \$1/1000 \" C\"}" /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo n/a); echo "== oom"; up=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0); echo "uptime_sec=$up"; dmesg 2>/dev/null | grep -i "killed process" | tail -5; echo "== ollama"; curl -s -m 5 http://localhost:11434/api/tags -o /dev/null -w "api_http=%{http_code}\n" || echo "api=down"; echo "== failedsvc"; systemctl --failed --no-legend 2>/dev/null | head -20; echo "== rebootreq"; [ -f /var/run/reboot-required ] && echo yes || echo no; echo "== inodes"; df -iP / 2>/dev/null | tail -1 | tr -s " " | cut -d" " -f5 | tr -cd "0-9"; echo; echo "== smart"; for d in /dev/sda /dev/sdb /dev/nvme0n1 /dev/mmcblk0; do [ -b "$d" ] || continue; case "$d" in /dev/mmcblk*) ;; *) [ -x /usr/local/sbin/drive-health ] && continue;; esac; r=$(sudo -n smartctl -H "$d" 2>/dev/null; smartctl -H "$d" 2>/dev/null); w=$(echo "$r" | grep -oiE "passed|failed" | head -1); if [ -n "$w" ]; then echo "$d: $w"; else case "$d" in /dev/mmcblk*) ;; *) systemd-detect-virt -q 2>/dev/null || echo "$d: unchecked";; esac; fi; done; if [ -x /usr/local/sbin/drive-health ]; then sudo -n /usr/local/sbin/drive-health 2>/dev/null || echo "drives: unchecked"; fi; echo "== ro"; grep -E " (ext4|xfs|btrfs) " /proc/mounts 2>/dev/null | grep -v "bind" | grep -vE " /(snap|var/snap)(/|$)" | cut -d" " -f2,4 | grep -E "[ ,]ro(,|$)" | cut -d" " -f1 | head -5; echo "== dmesg"; dmesg 2>/dev/null | grep -iE "I/O error|EXT4-fs error|Buffer I/O error|scsi error" | tail -5; echo "== clock"; timedatectl show -p NTPSynchronized --value 2>/dev/null || echo unknown; echo "== end"'''
 
 DEEP_DISK = r'''echo "== du"; timeout 50 du -sh ~/.ollama/models ~/dual/logs 2>/dev/null; echo "== topdirs"; timeout 50 du -sh ~/* 2>/dev/null | sort -rh | head -6; echo "== journal"; journalctl --disk-usage 2>/dev/null | head -2; echo "== models"; timeout 20 ollama list 2>/dev/null | head -12'''
 
@@ -555,6 +560,18 @@ def check_host(w, host, label, now=None):
         w.flags.append(
             f"warn:smart:{label} disk health FAILED: "
             + ";".join(smart_bad))
+    # A check that couldn't run used to look the same as a healthy drive.
+    smart_wear = [ln for ln in sections.get("smart", []) if ": warning" in ln]
+    if smart_wear:
+        w.flags.append(
+            f"warn:smart_wear:{label} drive showing early signs of trouble: "
+            + ";".join(smart_wear))
+    smart_blind = [ln.split(":")[0] for ln in sections.get("smart", [])
+                   if ": unchecked" in ln]
+    if smart_blind:
+        w.flags.append(
+            f"warn:smart_unchecked:{label} drive health can't be checked: "
+            + ",".join(smart_blind))
     ro_mounts = [ln for ln in sections.get("ro", []) if ln.strip()][:5]
     if ro_mounts:
         w.flags.append(
@@ -1287,6 +1304,8 @@ def hint_for(kind, mount=""):
         "inodes": f"Check: df -i {mount or '/'}",
         "failedsvc": "Check: systemctl --failed, then journalctl -u <unit> -n 50 for the one that matters",
         "smart": "Check: sudo smartctl -a <device> for the full SMART report",
+        "smart_wear": "Check: sudo smartctl -a <device>; make sure what's on it is backed up",
+        "smart_unchecked": "Check: sudo -n /usr/local/sbin/drive-health; if it's missing, run drives/setup-drives.sh there",
         "readonly": 'Check: dmesg | grep -iE "error|remount" for what forced it read-only',
         "dmesg": 'Check: dmesg | grep -iE "I/O error|EXT4-fs error" | tail',
         "temp": "Check: uptime for load; vcgencmd measure_temp or sensors for cooling",
@@ -1359,6 +1378,8 @@ EVIDENCE_SECTIONS = {
     "failedsvc": ("failedsvc",),
     "reboot_required": ("rebootreq",),
     "smart": ("smart",),
+    "smart_wear": ("smart",),
+    "smart_unchecked": ("smart",),
     "readonly": ("ro",),
     "dmesg": ("dmesg",),
     "clock": ("clock",),

@@ -13,7 +13,7 @@ Every run (cron, every 10 minutes):
    disk and inode usage, memory, OOM kills from the last 24h
    (`OOM_WINDOW_HOURS`), Ollama API, temperature (warn at `TEMP_WARN`,
    default 80C), failed systemd services, pending-reboot flag, SMART
-   disk health (best-effort), read-only remounts, disk/filesystem errors
+   disk health (see [Drive health](#drive-health)), read-only remounts, disk/filesystem errors
    in dmesg, and NTP clock sync.
 2. **Stuck-job detection**: a duel/inference process alive plus its newest
    per-duel transcript not growing plus the inference server pegged =
@@ -124,6 +124,29 @@ if it's unreachable; triage then falls back to the rule-based verdicts.
 - `fleet-watch.conf.q` / `fleet-watch.conf.pi` — per-box config templates;
   copy the right one to `fleet-watch.conf` and edit the marked lines (peer
   host, fleet hosts, ntfy topic URL, `OLLAMA_HOST`/`MODEL` for remote triage)
+
+## Drive health
+
+`smartctl` needs root, so each machine with real drives needs a one-time
+setup. Copy `drives/` to it and run, from your own account:
+
+```
+sudo bash setup-drives.sh
+```
+
+That installs `smartmontools` if it's missing, plus
+`/usr/local/sbin/drive-health`: a root-owned, read-only script that
+ignores any options. The sudo rule it adds covers that script and nothing
+else. `sudo bash setup-drives.sh --remove` takes both off again.
+
+`drive-health` finds every drive itself and doesn't wake sleeping ones.
+As well as the drive's own verdict, it warns about early signs the verdict
+tends to leave out: pending or uncorrectable sectors, more than 10
+reallocated sectors, NVMe media errors and wear.
+
+Without it, the monitor falls back to `smartctl` on the usual device
+names. A physical machine whose drives can't be checked raises
+`smart_unchecked` rather than passing silently.
 
 ## Install
 
