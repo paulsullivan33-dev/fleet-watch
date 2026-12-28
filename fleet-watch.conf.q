@@ -16,18 +16,18 @@ FLEET_HOSTS="paul@paul-Vostro-260a paul@paul-OptiPlex-7010"
 NTFY_URL="https://ntfy.sh/REPLACE_WITH_YOUR_TOPIC"
 
 # Small model on THIS box used for triage.
-MODEL="qwen3:1.7b"
+MODEL="qwen3.5:4b"
 
 # Where duel logs live on THIS box.
-DUEL_DIR="$HOME/dual"
+DUEL_DIR="/home/arduino/dual"
 
 # Check cadence (should match the cron interval) and thresholds.
 INTERVAL_MIN=10
-DISK_WARN=85
+DISK_WARN=90
 DISK_CRIT=95
 # A duel whose log hasn't grown in this long (minutes) is suspicious.
 # Small models at 2-3 tok/s can take 20+ min per turn; 60 is conservative.
-STUCK_AFTER_MIN=60
+STUCK_AFTER_MIN=120
 # Only OOM kills newer than this (hours) raise a flag; older dmesg
 # entries are ignored so a single past event doesn't nag forever.
 OOM_WINDOW_HOURS=24
@@ -52,12 +52,15 @@ FILELIST_WORKER_HOST="paul@192.168.1.119"
 MINER_IPS="192.168.1.125 192.168.1.154 192.168.1.188 192.168.1.190"
 # NerdMiner drop history (2026-11-23): persistent drop/return log with
 # durations and daily tallies, rendered to a big-text index.html.
-# Empty = off. Enable on ONE watcher only, or the histories double up.
-#MINER_HISTORY_DIR="$HOME/fleet-watch/miner-history"
-#MINER_HISTORY_SYNC="paul@192.168.1.119:/myData/share1/miner-history"
+# Two recorders run: the Pi is primary (syncs to miner-history/) and
+# the Q is second (syncs to miner-history-q/) - separate sync folders
+# so the two never clobber each other. This is the Q copy: second
+# recorder, syncing to miner-history-q/.
+MINER_HISTORY_DIR="$HOME/fleet-watch/miner-history"
+MINER_HISTORY_SYNC="paul@192.168.1.119:/myData/share1/miner-history-q"
 # Daily newly-failed systemd units. Hosts this box cannot SSH to are
 # reported as coverage gaps, never alerts.
-FAILED_UNIT_HOSTS="paul@192.168.1.236 paul@192.168.1.119 paul@192.168.1.118 paul@192.168.1.92 paul@192.168.1.248 paul@192.168.1.185 paul@192.168.1.165 paul@192.168.1.179"
+FAILED_UNIT_HOSTS="paul@192.168.1.236 paul@192.168.1.119 paul@192.168.1.118 paul@192.168.1.92 paul@192.168.1.248 paul@192.168.1.185 paul@192.168.1.179"
 FAILED_UNITS_INTERVAL_H=23
 # usenetFetch stall watch (silent whenever usenetFetch is not running).
 USENET_HOST="paul@192.168.1.119"
