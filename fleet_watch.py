@@ -37,6 +37,13 @@ Differences from the bash version, by design:
     + boot identity in state), so one already-reported kill never flags
     again; only a NEWER kill re-flags. The bash version re-derived the
     flag from dmesg on every run for the whole 24h window.
+  * Dmesg disk/filesystem errors get the same per-event memory
+    (2026-12-05): only errors NEWER than the newest already reported
+    for the host+boot flag, and first sight of a host records a
+    baseline instead of alerting on whatever history sits in the ring
+    buffer. Before this, any error line in the tail of dmesg
+    re-flagged whenever the alert bundle changed — one Pi Buffer I/O
+    error 22 days old alerted four times in two days.
   * --beta mode (or FW_BETA=1): everything is labeled BETA — ntfy titles
     get a "BETA " prefix — and state/log/report live in
     ~/.fleet-watch-beta, so a beta watcher can shadow the production
@@ -231,6 +238,7 @@ class Watcher:
         self.triage_summary = []   # one-liner per host/check
         self.detail_by_host = {}   # label -> deep-disk text
         self.probe_by_label = {}   # label -> raw probe output (alert evidence)
+        self.dmesg_new = {}        # label -> NEW dmesg error count this run
         self.oom_window_sec = cfg_int(self.cfg, "OOM_WINDOW_HOURS") * 3600
 
     # -- logging ------------------------------------------------------
@@ -427,7 +435,11 @@ def triage_host_line(w, label, out, ollama_mon=True):
     ro = [ln for ln in sections.get("ro", []) if ln.strip()][:5]
     if ro:
         extra += " | readonly:" + ",".join(ro)
-    dm_n = len([ln for ln in sections.get("dmesg", []) if ln.strip()])
+    # NEW-error count from dmesg_check when check_host already ran it
+    # (the normal flow); raw section count only as a fallback.
+    dm_n = w.dmesg_new.get(label)
+    if dm_n is None:
+        dm_n = len([ln for ln in sections.get("dmesg", []) if ln.strip()])
     if dm_n > 0:
         extra += f" | dmesg_err:{dm_n}"
     if _section_first(sections, "clock") == "no":
@@ -482,6 +494,94 @@ def oom_check(w, label, out, now):
     newest = max(in_window)
     if newest > seen_ts:
         w.state.set(key, f"{boot_epoch}:{newest}")
+
+
+def dmesg_check(w, label, out, now):
+    """Per-event dmesg-error memory, mirroring oom_check: flag only
+    disk/filesystem errors NEWER than the newest one already reported
+    for this host+boot. State: dmesg_seen_<label> =
+    '<boot_epoch>:<max_kernel_ts>', with boot identity derived from
+    the probe's uptime_sec exactly as oom_check derives it. Three
+    modes per host:
+      baseline  — no stored watermark: record the newest timestamp
+        present and report nothing. Errors already sitting in the
+        ring buffer when the watcher first looks are old news (the
+        same first-sight rule failed_units_eval uses). This is what
+        retires long-lived errors the day the fix deploys.
+      watermark — stored boot matches: only errors with a kernel
+        timestamp above the stored one are new.
+      newboot   — stored watermark is from a previous boot: dmesg is
+        fresh since the reboot, so errors present are genuinely from
+        this boot and count as new (oom_check treats post-reboot
+        kills the same way).
+    Lines without a parseable kernel timestamp (rare — dmesg lines
+    normally always carry one), and all lines when the probe's
+    uptime is unavailable, fall back to a stored set of line hashes,
+    dmesg_hash_<label>, with the same first-sight baseline. Returns
+    the number of NEW error lines; check_host stashes it in
+    w.dmesg_new so the triage line reports the same count.
+    """
+    sections = split_sections(out)
+    lines = [ln for ln in sections.get("dmesg", []) if ln.strip()]
+    if not lines:
+        return 0
+    up = 0
+    for ln in sections.get("oom", []):
+        if ln.startswith("uptime_sec="):
+            try:
+                up = int(ln.split("=", 1)[1])
+            except ValueError:
+                pass
+    key = "dmesg_seen_" + state_key_for(label)
+    stored = w.state.get(key)
+    boot_epoch = now - up if up > 0 else 0
+    mode = "baseline"
+    seen_ts = -1
+    if up <= 0:
+        mode = "hashonly"
+    elif stored and ":" in stored:
+        b, _, ts = stored.partition(":")
+        try:
+            if abs(int(b) - boot_epoch) <= 180:
+                mode = "watermark"
+                seen_ts = int(ts)
+            else:
+                mode = "newboot"
+        except ValueError:
+            pass
+    hkey = "dmesg_hash_" + state_key_for(label)
+    hstored = w.state.get(hkey)
+    seen_hashes = hstored.split(",") if hstored else None
+    new = 0
+    new_hashes = []
+    max_ts = seen_ts
+    for ln in lines:
+        m = re.match(r"\[\s*(\d+)\.", ln)
+        if m and mode not in ("baseline", "hashonly"):
+            t = int(m.group(1))
+            if t > max_ts:
+                max_ts = t
+            if mode == "newboot" or t > seen_ts:
+                new += 1
+            continue
+        if m and mode == "baseline":
+            t = int(m.group(1))
+            if t > max_ts:
+                max_ts = t
+            continue
+        h = hashlib.md5(
+            ln.strip().encode("utf-8", "replace")).hexdigest()[:12]
+        if seen_hashes is None:
+            new_hashes.append(h)  # hash-fallback baseline run
+        elif h not in seen_hashes and h not in new_hashes:
+            new += 1
+            new_hashes.append(h)
+    if up > 0 and mode != "hashonly" and max_ts > seen_ts:
+        w.state.set(key, f"{boot_epoch}:{max_ts}")
+    if new_hashes:
+        merged = (seen_hashes or []) + new_hashes
+        w.state.set(hkey, ",".join(merged[-50:]))
+    return new
 
 
 def ollama_expected(w, host):
@@ -540,6 +640,7 @@ def check_host(w, host, label, now=None):
     w.unreach_clear(label)
     w.report.append(f"[{label}]")
     w.report.extend(out.rstrip("\n").splitlines())
+    w.dmesg_new[label] = dmesg_check(w, label, out, now)
     w.triage_summary.append(
         triage_host_line(w, label, out, ollama_expected(w, host)))
     disk_flags_for(w, label, out)
@@ -573,10 +674,10 @@ def check_host(w, host, label, now=None):
     if ro_mounts:
         w.flags.append(
             f"warn:readonly:{label} read-only mount(s): " + ",".join(ro_mounts))
-    dmesg_err = len([ln for ln in sections.get("dmesg", []) if ln.strip()])
-    if dmesg_err > 0:
+    if w.dmesg_new.get(label, 0) > 0:
         w.flags.append(
-            f"warn:dmesg:{label} {dmesg_err} disk/filesystem error(s) in dmesg")
+            f"warn:dmesg:{label} {w.dmesg_new[label]} new disk/filesystem "
+            "error(s) in dmesg")
     if _section_first(sections, "clock") == "no":
         w.flags.append(f"warn:clock:{label} system clock not NTP-synchronized")
     tp = _section_first(sections, "temp")
