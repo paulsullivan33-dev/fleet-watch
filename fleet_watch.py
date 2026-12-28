@@ -975,6 +975,65 @@ def ct_now():
     return datetime.now().astimezone()
 
 
+def in_league_window(when=None):
+    """True during the duel league window, 22:00-06:00 America/Chicago.
+
+    Added 2026-12-10 (Paul approved): triage points at a REMOTE Ollama
+    (the ProDesk), so the old local-only duel guard in run() never
+    engaged, and both watchers spent the league night queueing
+    /api/generate calls against the box running the league. In this
+    window fleet-watch still runs every basic check and sends raw
+    alerts; only the LLM triage (and its OLLAMA_HOST /api/tags
+    preflight) is deferred. Checks re-detect still-active flags every
+    run, so triage resumes by itself on the first run at/after 06:00,
+    still under TRIAGE_BUDGET_SEC and the 6h same-issue suppression.
+
+    `when` defaults to now in America/Chicago (ct_now, zoneinfo, so
+    DST is handled and the host's own timezone does not matter). An
+    aware datetime is converted to America/Chicago; a naive one is
+    taken as Chicago wall time (that is how the boundary tests pass
+    times in).
+    """
+    when = _as_ct(when)
+    return when.hour >= 22 or when.hour < 6
+
+
+def _as_ct(when=None):
+    """`when` as America/Chicago wall time (now if None). Aware datetimes
+    are converted; naive ones are taken as Chicago wall time."""
+    if when is None:
+        return ct_now()
+    if when.tzinfo is not None and ZoneInfo is not None:
+        try:
+            return when.astimezone(ZoneInfo("America/Chicago"))
+        except Exception:
+            pass
+    return when
+
+
+def in_triage_hours(when=None):
+    """True 07:00-22:00 America/Chicago: the only hours LLM triage may
+    call the model (Paul, 2026-12-10: overnight nothing is getting
+    fixed anyway, and 22:00 is when the league window takes the box)."""
+    return 7 <= _as_ct(when).hour < 22
+
+
+def triage_decision(last_attempt_hour, when=None):
+    """(allowed, defer_reason, hour_key) for LLM triage this run.
+
+    Always allowed (Paul, 2026-12-19): an LLM evaluates every run
+    that has flags -- "there is plenty of inference to go around."
+    This retires the 2026-12-10 rules (at most one attempt per clock
+    hour, and only 07:00-22:00 CT). `last_attempt_hour` is still
+    accepted and the current hour key still returned so the caller
+    can keep stamping state, but neither gates anything now. A dead
+    endpoint is caught by the caller's preflight and degrades the
+    run to raw findings with a triage_endpoint flag.
+    """
+    when = _as_ct(when)
+    return (True, "", when.strftime("%Y-%m-%dT%H"))
+
+
 def _mh_paths(w):
     d = os.path.expanduser(w.cfg.get("MINER_HISTORY_DIR", "") or "")
     return (d, os.path.join(d, "state.json"),
@@ -2076,10 +2135,26 @@ def run(w):
         f.write(overview)
     w.log_block("triage overview", overview)
 
+    # LLM triage runs on every run that has flags (Paul,
+    # 2026-12-19), around the clock; the OLLAMA_HOST preflight runs
+    # whenever there are flags to triage. A dead endpoint flags
+    # triage_endpoint and the run degrades to raw findings; a dead
+    # HOST still flags unreachable via the SSH checks.
+    # The only fallback to raw findings is Robby not answering
+    # (the preflight, or a call itself); no per-run time budget.
+    triage_eligible, triage_defer_reason, triage_hour = triage_decision(
+        w.state.get("last_triage_attempt_hour"))
     endpoint_down = False
-    rc, _ = w.run(["curl", "-s", "-m", "10",
-                   w.cfg.get("OLLAMA_HOST", "") + "/api/tags",
-                   "-o", "/dev/null"], timeout=20)
+    rc = 0
+    if w.flags and triage_eligible:
+        w.state.set("last_triage_attempt_hour", triage_hour)
+        rc, _ = w.run(["curl", "-s", "-m", "10",
+                       w.cfg.get("OLLAMA_HOST", "") + "/api/tags",
+                       "-o", "/dev/null"], timeout=20)
+    elif w.flags:
+        w.log(f"LLM triage and OLLAMA_HOST preflight deferred: "
+              f"{triage_defer_reason}; basic checks and raw alerts "
+              f"continue")
     if rc != 0:
         endpoint_down = True
         w.flags.append(
@@ -2121,6 +2196,10 @@ def run(w):
                       "another model loaded")
         if endpoint_down:
             allow_triage = False
+        if not triage_eligible:
+            allow_triage = False
+            w.log(f"triage model calls deferred: {triage_defer_reason}; "
+                  f"raw findings only")
 
         group_keys = []
         for f in w.flags:
@@ -2133,8 +2212,6 @@ def run(w):
         body = ""
         model_any = False
         ev_budget = [EVIDENCE_BUDGET_CHARS]
-        budget_end = time.monotonic() + cfg_int(w.cfg, "TRIAGE_BUDGET_SEC")
-        budget_logged = False
         for key in group_keys:
             g_label = key.split("|", 1)[0]
             g_mount = key.split("|disk|", 1)[1] if "|disk|" in key else ""
@@ -2146,15 +2223,9 @@ def run(w):
                 f.write(g_input)
             w.log_block(f"triage input [{key}]", g_input)
             g_answer = ""
-            remaining = int(budget_end - time.monotonic())
             use_model = allow_triage and not script_only_group(w, key)
-            if use_model and remaining < 15:
-                use_model = False
-                if not budget_logged:
-                    w.log("triage budget spent: remaining groups sent as raw findings")
-                    budget_logged = True
             if use_model:
-                g_answer = call_model(w, g_file, timeout=min(300, remaining))
+                g_answer = call_model(w, g_file)
                 w.log_block(f"triage response [{key}]", g_answer + "\n")
                 if not g_answer:
                     err = ""
@@ -2178,6 +2249,9 @@ def run(w):
             body += render_evidence(w, key, ev_budget)
         if model_any:
             full = f"fleet-watch {sev} — per-issue triage:\n" + body
+        elif triage_defer_reason:
+            full = (f"fleet-watch {sev} (LLM triage deferred — "
+                    f"{triage_defer_reason}; raw findings):\n" + body)
         else:
             full = (f"fleet-watch {sev} (model triage unavailable — raw "
                     f"findings):\n" + body)

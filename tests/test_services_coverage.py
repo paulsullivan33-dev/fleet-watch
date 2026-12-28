@@ -344,7 +344,11 @@ if __name__ == "__main__":
 
 
 class TriageBudgetTests(unittest.TestCase):
-    def test_budget_caps_model_time_and_falls_back_to_raw(self):
+    def test_no_budget_calls_model_for_every_group_at_default_timeout(self):
+        # Paul, 2026-12-19: the per-run triage time budget is retired.
+        # Even with TRIAGE_BUDGET_SEC set in the conf, every issue
+        # group gets a model call at the default timeout, and no group
+        # falls back to raw findings because a budget ran out.
         with tempfile.TemporaryDirectory() as tmp:
             w = make_watcher(tmp, 'OLLAMA_HOST="http://192.168.1.236:11434"\n'
                                   'TRIAGE_BUDGET_SEC=100\n')
@@ -378,13 +382,15 @@ class TriageBudgetTests(unittest.TestCase):
                  fw.check_miners, fw.check_failed_units, fw.check_usenet_stall,
                  fw.check_dxticker, fw.check_upstream, fw.call_model,
                  fw.time.monotonic) = orig
-            # 100 s budget: call 1 (100 left), call 2 (40 left), then raw.
-            self.assertEqual(timeouts, [100, 40])
+            # No budget: all four groups are called at the 300 s
+            # default despite TRIAGE_BUDGET_SEC=100 in the conf, each
+            # group's model prose lands in the alert, and nothing is
+            # logged about a budget being spent.
+            self.assertEqual(timeouts, [300, 300, 300, 300])
             self.assertEqual(len(sent), 1)
-            self.assertIn("host-c has a pending reboot", sent[0])   # raw finding
-            self.assertIn("host-d has a pending reboot", sent[0])
+            self.assertEqual(sent[0].count("prose"), 4)
             with open(w.log_file) as f:
-                self.assertIn("triage budget spent", f.read())
+                self.assertNotIn("triage budget spent", f.read())
 
     def test_default_budget_leaves_room_under_cron_limit(self):
         self.assertLessEqual(int(fw.DEFAULTS["TRIAGE_BUDGET_SEC"]), 300)
